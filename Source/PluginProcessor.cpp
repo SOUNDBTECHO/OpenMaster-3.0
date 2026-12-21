@@ -25,7 +25,7 @@ OpenMasterProcessor::OpenMasterProcessor()
     OM_PARAM_LIST (OM_BIND)
 #undef OM_BIND
 
-    for (auto* filters : { &tiltLow, &tiltHigh, &eqLowCut, &eqLow, &eqMid, &eqHigh })
+    for (auto* filters : { &eqLowCut, &eqLow, &eqMid, &eqHigh, &compScFilter, &satPre, &satPost })
         for (auto& f : *filters)
             f.coefficients = unityCoefficients();
 
@@ -79,13 +79,33 @@ void OpenMasterProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     outGainSm.setCurrentAndTargetValue (dbToGain (raw.outGain->load()));
     widthSm.setCurrentAndTargetValue (raw.stWidth->load() * 0.01f);
 
-    for (auto* filters : { &tiltLow, &tiltHigh, &eqLowCut, &eqLow, &eqMid, &eqHigh })
+    for (auto* filters : { &eqLowCut, &eqLow, &eqMid, &eqHigh, &compScFilter, &satPre, &satPost })
         for (auto& f : *filters)
+            f.reset();
+    for (auto* shelves : { &tiltLow, &tiltHigh })
+        for (auto& f : *shelves)
             f.reset();
     eqCache.fill (std::numeric_limits<float>::quiet_NaN());
     tiltCache = -1000.0f;
+    compScCache = -1.0f;
+    satPrevIn.fill (0.0);
 
-    punch.prepare (sr);
+    // Saturation emphasis: highs are lowered before the curve and restored after it,
+    // so the saturation works mostly on lows and mids and the top end stays clean.
+    {
+        const auto pre  = ArrayCoefs::makeHighShelf (sr, juce::jmin (3000.0f, (float) sr * 0.45f), 0.7071f, dbToGain (-5.0f));
+        const auto post = ArrayCoefs::makeHighShelf (sr, juce::jmin (3000.0f, (float) sr * 0.45f), 0.7071f, dbToGain (5.0f));
+        for (size_t c = 0; c < 2; ++c)
+        {
+            *satPre[c].coefficients = pre;
+            *satPost[c].coefficients = post;
+        }
+    }
+
+    punch.prepare (sr, 2);
+    compDetector.prepare (sr, 10.0f);
+    for (auto& d : mbDetector)
+        d.prepare (sr, 6.0f);
     gate.prepare (sr);
     comp.prepare (sr);
     for (auto& c : mbComp)
@@ -97,8 +117,9 @@ void OpenMasterProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     mbAllpass.setType (juce::dsp::LinkwitzRileyFilterType::allpass);
     mbXLowCache = mbXHighCache = -1.0f;
 
-    satOs = std::make_unique<juce::dsp::Oversampling<float>> (2, 1, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, true);
-    clipOs = std::make_unique<juce::dsp::Oversampling<float>> (2, 1, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, true);
+    // 4x linear-phase oversampling for the non-linear stages (low aliasing, no phase smear)
+    satOs = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
+    clipOs = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
     satOs->initProcessing ((size_t) maxBlock);
     clipOs->initProcessing ((size_t) maxBlock);
     for (auto& d : satDc)
@@ -123,7 +144,7 @@ void OpenMasterProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     monoScratch.assign ((size_t) maxBlock, 0.0f);
 
     const auto osLatency = satOs->getLatencyInSamples() + clipOs->getLatencyInSamples();
-    setLatencySamples ((int) std::round (osLatency) + limiter.getLatency());
+    setLatencySamples ((int) std::round (osLatency) + limiter.getLatency() + punch.getLatency());
 
     updateParameters();
 }
@@ -156,17 +177,15 @@ void OpenMasterProcessor::updateParameters()
 
     const float nyq = (float) sr * 0.45f;
 
-    // Tone macro: gentle tilt around ~1 kHz
+    // Tone macro: first-order tilt EQ pivoting at 700 Hz, up to +/-3 dB at the extremes
     if (! juce::exactlyEqual (cur.tone, tiltCache))
     {
         tiltCache = cur.tone;
-        const float tiltDb = 2.0f * cur.tone;
-        const auto lo = ArrayCoefs::makeLowShelf (sr, 250.0f, 0.6f, dbToGain (-tiltDb));
-        const auto hi = ArrayCoefs::makeHighShelf (sr, juce::jmin (4000.0f, nyq), 0.6f, dbToGain (tiltDb));
+        const float tiltDb = 3.0f * cur.tone;
         for (size_t c = 0; c < 2; ++c)
         {
-            *tiltLow[c].coefficients = lo;
-            *tiltHigh[c].coefficients = hi;
+            tiltLow[c].setup (sr, om::FirstOrderShelf::Type::low, 700.0f, -tiltDb);
+            tiltHigh[c].setup (sr, om::FirstOrderShelf::Type::high, 700.0f, tiltDb);
         }
     }
 
@@ -204,6 +223,13 @@ void OpenMasterProcessor::updateParameters()
     cur.compMakeup = raw.compMakeup->load();
     cur.compMix = raw.compMix->load() * 0.01f;
     comp.setTimes (raw.compAttack->load(), raw.compRelease->load());
+    if (const float sc = raw.compScHpf->load(); ! juce::exactlyEqual (sc, compScCache))
+    {
+        compScCache = sc;
+        const auto hp = ArrayCoefs::makeHighPass (sr, juce::jmin (sc, nyq), 0.7071f);
+        for (auto& f : compScFilter)
+            *f.coefficients = hp;
+    }
 
     // Multiband
     const float xLow = juce::jmin (raw.mbXLow->load(), nyq);
@@ -334,10 +360,8 @@ void OpenMasterProcessor::processChunk (float* const* ch, int numCh, int n)
             ch[c][i] *= g;
     }
 
-    if (std::abs (cur.tone) > 0.005f)
-        processTilt (ch, numCh, n);
-    if (std::abs (cur.punch) > 0.005f)
-        processPunch (ch, numCh, n);
+    processTilt (ch, numCh, n); // first-order and cheap; always running avoids clicks when Tone leaves 0
+    punch.process (ch, numCh, n, cur.punch); // always runs: keeps latency constant
 
     // ---- module chain
     const Order ord = order.load();
@@ -450,20 +474,7 @@ void OpenMasterProcessor::processTilt (float* const* ch, int numCh, int n)
 {
     for (int c = 0; c < numCh; ++c)
         for (int i = 0; i < n; ++i)
-            ch[c][i] = tiltHigh[(size_t) c].processSample (tiltLow[(size_t) c].processSample (ch[c][i]));
-}
-
-void OpenMasterProcessor::processPunch (float* const* ch, int numCh, int n)
-{
-    for (int i = 0; i < n; ++i)
-    {
-        float level = 0.0f;
-        for (int c = 0; c < numCh; ++c)
-            level = juce::jmax (level, std::abs (ch[c][i]));
-        const float g = punch.process (level, cur.punch);
-        for (int c = 0; c < numCh; ++c)
-            ch[c][i] *= g;
-    }
+            ch[c][i] = tiltHigh[(size_t) c].process (tiltLow[(size_t) c].process (ch[c][i]));
 }
 
 void OpenMasterProcessor::processGate (float* const* ch, int numCh, int n)
@@ -508,9 +519,14 @@ void OpenMasterProcessor::processComp (float* const* ch, int numCh, int n)
     double grSum = 0.0;
     for (int i = 0; i < n; ++i)
     {
-        float level = 0.0f;
+        // stereo-linked RMS of the high-passed side-chain
+        float sq = 0.0f;
         for (int c = 0; c < numCh; ++c)
-            level = juce::jmax (level, std::abs (ch[c][i]));
+        {
+            const float s = compScFilter[(size_t) c].processSample (ch[c][i]);
+            sq += s * s;
+        }
+        const float level = compDetector.process (sq / (float) numCh) * 1.41421356f; // RMS of a sine reads as its peak
 
         const float gr = comp.process (level, cur.compThresh, cur.compRatio);
         grSum += gr;
@@ -543,9 +559,10 @@ void OpenMasterProcessor::processMultiband (float* const* ch, int numCh, int n)
         float gains[3];
         for (int b = 0; b < 3; ++b)
         {
-            float level = 0.0f;
+            float sq = 0.0f;
             for (int c = 0; c < numCh; ++c)
-                level = juce::jmax (level, std::abs (bands[b][c]));
+                sq += bands[b][c] * bands[b][c];
+            const float level = mbDetector[(size_t) b].process (sq / (float) numCh) * 1.41421356f;
             const float gr = mbComp[(size_t) b].process (level, cur.mbThr[b], cur.mbRatio);
             grSum[b] += gr;
             gains[b] = dbToGain (gr);
@@ -560,35 +577,62 @@ void OpenMasterProcessor::processMultiband (float* const* ch, int numCh, int n)
 
 void OpenMasterProcessor::processSaturation (float* const* ch, int numCh, int n)
 {
+    if (cur.satOn)
+        for (int c = 0; c < numCh; ++c)
+            for (int i = 0; i < n; ++i)
+                ch[c][i] = satPre[(size_t) c].processSample (ch[c][i]);
+
     juce::dsp::AudioBlock<float> block (ch, (size_t) numCh, (size_t) n);
     auto up = satOs->processSamplesUp (block);
 
     if (cur.satOn)
     {
+        // Unity gain for small signals: quiet material passes clean, louder parts are rounded off.
         const float g = dbToGain (cur.satDrive);
-        const float bias = cur.satWarmth * 0.35f;
+        const float bias = cur.satWarmth * 0.3f;
         const float tb = std::tanh (bias);
-        const float norm = 1.0f / juce::jmax (1.0e-3f, std::tanh (g + bias) - tb); // full scale stays full scale
+        const float norm = 1.0f / (g * (1.0f - tb * tb));
         const float mix = cur.satMix;
+
+        // First-order antiderivative anti-aliasing (ADAA) on top of 4x oversampling:
+        // y = (F(u1) - F(u0)) / (u1 - u0), F = log cosh, which suppresses the folded
+        // harmonics a plain tanh would create. The dry path takes the matching half-sample average.
+        auto logCosh = [] (double u) { const double a = std::abs (u); return a + std::log1p (std::exp (-2.0 * a)) - 0.69314718055994530942; };
 
         for (size_t c = 0; c < up.getNumChannels(); ++c)
         {
             float* d = up.getChannelPointer (c);
+            double x0 = satPrevIn[c];
             for (size_t i = 0; i < up.getNumSamples(); ++i)
             {
-                const float x = d[i];
-                const float wet = (std::tanh (g * x + bias) - tb) * norm;
-                d[i] = x + mix * (wet - x);
+                const double x1 = d[i];
+                const double u0 = g * x0 + bias, u1 = g * x1 + bias;
+                const double du = u1 - u0;
+                const double t = std::abs (du) > 1.0e-5 ? (logCosh (u1) - logCosh (u0)) / du
+                                                        : std::tanh (0.5 * (u0 + u1));
+                const float wet = (float) ((t - tb) * norm);
+                const float dry = (float) (0.5 * (x0 + x1));
+                d[i] = dry + mix * (wet - dry);
+                x0 = x1;
             }
+            satPrevIn[c] = x0;
         }
     }
+    else
+        for (size_t c = 0; c < up.getNumChannels(); ++c)
+            satPrevIn[c] = up.getSample ((int) c, (int) up.getNumSamples() - 1);
 
     satOs->processSamplesDown (block);
 
-    if (cur.satOn && cur.satWarmth > 0.0f)
+    if (cur.satOn)
         for (int c = 0; c < numCh; ++c)
             for (int i = 0; i < n; ++i)
-                ch[c][i] = satDc[(size_t) c].process (ch[c][i]);
+            {
+                float y = satPost[(size_t) c].processSample (ch[c][i]);
+                if (cur.satWarmth > 0.0f)
+                    y = satDc[(size_t) c].process (y);
+                ch[c][i] = y;
+            }
 }
 
 void OpenMasterProcessor::processStereo (float* const* ch, int, int n)

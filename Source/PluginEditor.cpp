@@ -731,8 +731,9 @@ const AnalyserView::Node AnalyserView::nodes[4] = {
 AnalyserView::AnalyserView (OpenMasterProcessor& p) : proc (p)
 {
     fftData.assign ((size_t) fftSize * 2, 0.0f);
-    specIn.assign ((size_t) fftSize / 2, -120.0f);
-    specOut.assign ((size_t) fftSize / 2, -120.0f);
+    specIn.assign ((size_t) numPoints, -120.0f);
+    specOut.assign ((size_t) numPoints, -120.0f);
+    prefix.assign ((size_t) fftSize / 2 + 2, 0.0);
 }
 
 juce::Rectangle<float> AnalyserView::plotArea() const
@@ -780,14 +781,44 @@ void AnalyserView::analyse (om::AnalyserFeed& feed, std::vector<float>& smoothed
     fft.performFrequencyOnlyForwardTransform (fftData.data());
 
     const double rate = proc.getSampleRate() > 0.0 ? proc.getSampleRate() : 48000.0;
-    const float norm = 4.0f / (float) fftSize;
-    for (int b = 1; b < fftSize / 2; ++b)
+    const double norm = 4.0 / (double) fftSize;
+    const int bins = fftSize / 2;
+
+    // cumulative power, so any fractional-octave band can be averaged in O(1)
+    prefix[0] = 0.0;
+    for (int b = 0; b < bins; ++b)
     {
-        const float f = (float) (b * rate / fftSize);
-        float db = 20.0f * std::log10 (fftData[(size_t) b] * norm + 1.0e-9f);
-        db += 4.5f * std::log2 (juce::jmax (1.0f, f) / 1000.0f); // slope compensation, like most mastering analysers
-        auto& s = smoothed[(size_t) b];
-        s = db > s ? 0.55f * db + 0.45f * s : juce::jmax (db, s - 1.4f);
+        const double m = (double) fftData[(size_t) b] * norm;
+        prefix[(size_t) b + 1] = prefix[(size_t) b] + m * m;
+    }
+    prefix[(size_t) bins + 1] = prefix[(size_t) bins];
+
+    auto cumulative = [this, bins] (double binPos)
+    {
+        binPos = juce::jlimit (0.0, (double) bins, binPos);
+        const int i = (int) binPos;
+        const double frac = binPos - i;
+        return prefix[(size_t) i] + frac * (prefix[(size_t) i + 1] - prefix[(size_t) i]);
+    };
+
+    const double binPerHz = fftSize / rate;
+    const double halfBand = std::pow (2.0, 1.0 / 12.0); // 1/6-octave smoothing
+    for (int p = 0; p < numPoints; ++p)
+    {
+        const double f = 20.0 * std::pow (1000.0, (double) p / (numPoints - 1));
+        double lo = f / halfBand * binPerHz, hi = f * halfBand * binPerHz;
+        if (hi - lo < 1.0)
+        {
+            const double c = f * binPerHz;
+            lo = c - 0.5;
+            hi = c + 0.5;
+        }
+        const double power = (cumulative (hi + 0.5) - cumulative (lo + 0.5)) / (hi - lo);
+        float db = (float) (10.0 * std::log10 (power + 1.0e-20));
+        db += 4.5f * (float) std::log2 (f / 1000.0); // slope compensation, like most mastering analysers
+
+        auto& s = smoothed[(size_t) p];
+        s = db > s ? 0.6f * db + 0.4f * s : juce::jmax (db, s - 0.9f);
     }
 }
 
@@ -798,52 +829,40 @@ void AnalyserView::update()
     repaint();
 }
 
-juce::Path AnalyserView::spectrumPath (const std::vector<float>& bins, bool closed) const
+juce::Path AnalyserView::spectrumPath (const std::vector<float>& points, bool closed) const
 {
     const auto a = plotArea();
-    const double rate = proc.getSampleRate() > 0.0 ? proc.getSampleRate() : 48000.0;
-    const float binPerHz = (float) (fftSize / rate);
-
-    juce::Path p;
-    bool first = true;
-    for (float x = a.getX(); x <= a.getRight(); x += 2.0f)
+    std::vector<juce::Point<float>> pts;
+    pts.reserve ((size_t) numPoints);
+    for (int p = 0; p < numPoints; ++p)
     {
-        const float b0 = xToFreq (x) * binPerHz;
-        const float b1 = xToFreq (x + 2.0f) * binPerHz;
-        float v;
-        if (b1 - b0 < 1.0f)
-        {
-            const int i = juce::jlimit (1, fftSize / 2 - 2, (int) b0);
-            const float frac = juce::jlimit (0.0f, 1.0f, b0 - (float) i);
-            v = bins[(size_t) i] + frac * (bins[(size_t) i + 1] - bins[(size_t) i]);
-        }
-        else
-        {
-            v = -200.0f;
-            for (int i = juce::jmax (1, (int) b0); i <= juce::jmin (fftSize / 2 - 1, (int) b1); ++i)
-                v = juce::jmax (v, bins[(size_t) i]);
-        }
-        const float y = specDbToY (v);
-        if (first)
-        {
-            if (closed)
-            {
-                p.startNewSubPath (x, a.getBottom());
-                p.lineTo (x, y);
-            }
-            else
-                p.startNewSubPath (x, y);
-            first = false;
-        }
-        else
-            p.lineTo (x, y);
+        const float f = 20.0f * std::pow (1000.0f, (float) p / (float) (numPoints - 1));
+        pts.push_back ({ freqToX (f), specDbToY (points[(size_t) p]) });
     }
+
+    juce::Path path;
     if (closed)
     {
-        p.lineTo (a.getRight(), a.getBottom());
-        p.closeSubPath();
+        path.startNewSubPath (pts.front().x, a.getBottom());
+        path.lineTo (pts.front());
     }
-    return p;
+    else
+        path.startNewSubPath (pts.front());
+
+    // smooth curve through the points (quadratic segments between midpoints)
+    for (size_t i = 1; i + 1 < pts.size(); ++i)
+    {
+        const auto mid = (pts[i] + pts[i + 1]) * 0.5f;
+        path.quadraticTo (pts[i], mid);
+    }
+    path.lineTo (pts.back());
+
+    if (closed)
+    {
+        path.lineTo (pts.back().x, a.getBottom());
+        path.closeSubPath();
+    }
+    return path;
 }
 
 float AnalyserView::eqResponseDb (float freq) const
@@ -876,8 +895,13 @@ float AnalyserView::eqResponseDb (float freq) const
     const float tone = v ("mTone") * 0.01f;
     if (std::abs (tone) > 0.005f)
     {
-        total += magDb (AC::makeLowShelf (rate, 250.0f, 0.6f, om::dbToGain (-2.0f * tone)));
-        total += magDb (AC::makeHighShelf (rate, juce::jmin (4000.0f, nyq), 0.6f, om::dbToGain (2.0f * tone)));
+        // first-order tilt around 700 Hz (matches the processor)
+        const double wc = 2.0 * juce::MathConstants<double>::pi * 700.0;
+        const std::complex<double> s (0.0, 2.0 * juce::MathConstants<double>::pi * freq);
+        const double g = std::pow (10.0, 3.0 * tone / 20.0);
+        const auto low = (s + wc / g) / (s + wc);
+        const auto high = (g * s + wc) / (s + wc);
+        total += 20.0 * std::log10 (std::abs (low * high));
     }
     return (float) total;
 }

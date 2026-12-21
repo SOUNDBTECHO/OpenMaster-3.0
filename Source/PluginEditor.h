@@ -102,7 +102,7 @@ public:
     juce::String getStatusText() const;
 
 private:
-    static constexpr int fftOrder = 12, fftSize = 1 << fftOrder;
+    static constexpr int fftOrder = 13, fftSize = 1 << fftOrder, numPoints = 320;
 
     struct Node { const char* name; const char* freqId; const char* gainId; };
     static const Node nodes[4];
@@ -123,6 +123,7 @@ private:
     juce::dsp::FFT fft { fftOrder };
     juce::dsp::WindowingFunction<float> window { (size_t) fftSize, juce::dsp::WindowingFunction<float>::hann };
     std::vector<float> fftData, specIn, specOut;
+    std::vector<double> prefix;
     int dragNode = -1, hoverNode = -1;
 };
 

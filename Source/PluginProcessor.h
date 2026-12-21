@@ -14,7 +14,7 @@
     X(mTone) X(mPunch) X(mGlue) X(mWidth) \
     X(gtOn) X(gtThresh) X(gtRange) X(gtRatio) X(gtAttack) X(gtHold) X(gtRelease) \
     X(eqOn) X(eqLowCut) X(eqLowFreq) X(eqLowGain) X(eqMidFreq) X(eqMidGain) X(eqMidQ) X(eqHighFreq) X(eqHighGain) \
-    X(compOn) X(compThresh) X(compRatio) X(compAttack) X(compRelease) X(compMakeup) X(compMix) \
+    X(compOn) X(compThresh) X(compRatio) X(compAttack) X(compRelease) X(compScHpf) X(compMakeup) X(compMix) \
     X(mbOn) X(mbXLow) X(mbXHigh) X(mbThrLow) X(mbThrMid) X(mbThrHigh) X(mbRatio) X(mbAttack) X(mbRelease) \
     X(satOn) X(satDrive) X(satWarmth) X(satMix) \
     X(rvOn) X(rvMix) X(rvSize) X(rvDecay) X(rvPreDelay) X(rvLowCut) X(rvHighCut) X(rvWidth) \
@@ -139,7 +139,6 @@ private:
     void updateParameters();
     void processChunk (float* const* ch, int numCh, int n);
     void processTilt (float* const* ch, int numCh, int n);
-    void processPunch (float* const* ch, int numCh, int n);
     void processGate (float* const* ch, int numCh, int n);
     void processEq (float* const* ch, int numCh, int n);
     void processComp (float* const* ch, int numCh, int n);
@@ -162,7 +161,7 @@ private:
 
     // Macros
     using Filter = juce::dsp::IIR::Filter<float>;
-    std::array<Filter, 2> tiltLow, tiltHigh;
+    std::array<om::FirstOrderShelf, 2> tiltLow, tiltHigh;
     float tiltCache = -1000.0f;
     om::TransientShaper punch;
 
@@ -171,11 +170,17 @@ private:
     std::array<Filter, 2> eqLowCut, eqLow, eqMid, eqHigh;
     std::array<float, 8> eqCache {};
     om::GainComputer comp;
+    om::RmsDetector compDetector;
+    std::array<Filter, 2> compScFilter;
+    float compScCache = -1.0f;
     std::array<om::GainComputer, 3> mbComp;
+    std::array<om::RmsDetector, 3> mbDetector;
     juce::dsp::LinkwitzRileyFilter<float> mbSplitLow, mbSplitHigh, mbAllpass;
     float mbXLowCache = -1.0f, mbXHighCache = -1.0f;
     std::unique_ptr<juce::dsp::Oversampling<float>> satOs, clipOs;
     std::array<om::DcBlocker, 2> satDc;
+    std::array<Filter, 2> satPre, satPost;
+    std::array<double, 2> satPrevIn {};
     om::FdnReverb reverb;
     juce::dsp::LinkwitzRileyFilter<float> sideHighpass;
     float sideHpCache = -1.0f;

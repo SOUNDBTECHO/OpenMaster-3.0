@@ -13,18 +13,25 @@ inline float dbToGain (float db) noexcept { return std::exp (db * 0.11512925465f
 inline float gainToDb (float g) noexcept  { return g > 1.0e-6f ? 20.0f * std::log10 (g) : -120.0f; }
 
 //==============================================================================
-/** Feed-forward gain computer with a soft knee and attack/release smoothing
-    in the gain-reduction domain. Returns gain reduction in dB (<= 0). */
+/** Feed-forward gain computer with a soft knee and a two-stage (program-dependent) release.
+
+    The fast stage follows the music with the user's attack/release. A slow stage follows the
+    fast one with a long time constant and holds the average reduction, so sustained loud
+    passages are levelled smoothly instead of being pumped by every kick (the idea behind
+    "auto release" on mastering bus compressors). Returns gain reduction in dB (<= 0). */
 class GainComputer
 {
 public:
     void prepare (double sampleRate) { sr = sampleRate; reset(); }
-    void reset() { envDb = 0.0f; }
+    void reset() { fastDb = 0.0f; slowDb = 0.0f; }
 
     void setTimes (float attackMs, float releaseMs)
     {
-        attackCoef  = (float) std::exp (-1.0 / (juce::jmax (0.05, (double) attackMs)  * 0.001 * sr));
-        releaseCoef = (float) std::exp (-1.0 / (juce::jmax (1.0,  (double) releaseMs) * 0.001 * sr));
+        auto coef = [this] (double ms) { return (float) std::exp (-1.0 / (juce::jmax (0.05, ms) * 0.001 * sr)); };
+        attackCoef      = coef (attackMs);
+        releaseCoef     = coef (juce::jmax (1.0f, releaseMs));
+        slowAttackCoef  = coef (juce::jmax (150.0f, releaseMs * 1.5f));
+        slowReleaseCoef = coef (juce::jmax (600.0f, releaseMs * 4.0f));
     }
 
     float process (float levelLin, float thresholdDb, float ratio, float kneeDb = 6.0f) noexcept
@@ -41,16 +48,133 @@ public:
         else
             target = slope * over;
 
-        const float coef = target < envDb ? attackCoef : releaseCoef;
-        envDb = coef * envDb + (1.0f - coef) * target;
-        return envDb;
-    }
+        const float coef = target < fastDb ? attackCoef : releaseCoef;
+        fastDb = coef * fastDb + (1.0f - coef) * target;
 
-    float getCurrentReductionDb() const noexcept { return envDb; }
+        const float slowCoef = fastDb < slowDb ? slowAttackCoef : slowReleaseCoef;
+        slowDb = slowCoef * slowDb + (1.0f - slowCoef) * fastDb;
+
+        return juce::jmin (fastDb, slowDb);
+    }
 
 private:
     double sr = 44100.0;
-    float attackCoef = 0.0f, releaseCoef = 0.0f, envDb = 0.0f;
+    float attackCoef = 0.0f, releaseCoef = 0.0f, slowAttackCoef = 0.0f, slowReleaseCoef = 0.0f;
+    float fastDb = 0.0f, slowDb = 0.0f;
+};
+
+/** Mean-square level detector (stereo-linked RMS) with a time constant in milliseconds. */
+class RmsDetector
+{
+public:
+    void prepare (double sr, float timeMs) { coef = (float) std::exp (-1.0 / (timeMs * 0.001 * sr)); ms = 0.0f; }
+    void reset() { ms = 0.0f; }
+    float process (float squaredInput) noexcept
+    {
+        ms = coef * ms + (1.0f - coef) * squaredInput;
+        return std::sqrt (ms);
+    }
+private:
+    float coef = 0.99f, ms = 0.0f;
+};
+
+/** First-order shelving filter (6 dB/oct), designed with the bilinear transform. */
+class FirstOrderShelf
+{
+public:
+    enum class Type { low, high };
+
+    void setup (double sr, Type type, float cornerHz, float gainDb)
+    {
+        const double g = std::pow (10.0, gainDb / 20.0);
+        const double wc = juce::MathConstants<double>::twoPi * cornerHz;
+        const double k = wc / std::tan (wc / (2.0 * sr)); // pre-warped bilinear constant
+        // analogue prototypes: low shelf (s + g wc) / (s + wc), high shelf (g s + wc) / (s + wc)
+        const double bs = type == Type::low ? 1.0 : g, b0 = type == Type::low ? g * wc : wc;
+        const double as = 1.0, a0 = wc;
+        const double norm = as * k + a0;
+        b0z = (float) ((bs * k + b0) / norm);
+        b1z = (float) ((b0 - bs * k) / norm);
+        a1z = (float) ((a0 - as * k) / norm);
+    }
+
+    void reset() { z = 0.0f; }
+
+    float process (float x) noexcept
+    {
+        const float y = b0z * x + z;
+        z = b1z * x - a1z * y;
+        return y;
+    }
+
+private:
+    float b0z = 1.0f, b1z = 0.0f, a1z = 0.0f, z = 0.0f;
+};
+
+/** Sliding maximum over the last N samples (monotonic deque, O(1) per sample). */
+class SlidingMax
+{
+public:
+    void prepare (int windowLength)
+    {
+        length = juce::jmax (1, windowLength);
+        values.assign ((size_t) length + 1, 0.0f);
+        indices.assign ((size_t) length + 1, 0);
+        reset();
+    }
+
+    void reset() noexcept { head = tail = 0; index = 0; }
+
+    float process (float v) noexcept
+    {
+        const int cap = length + 1;
+        while (head != tail && values[(size_t) ((tail - 1 + cap) % cap)] <= v)
+            tail = (tail - 1 + cap) % cap;
+        values[(size_t) tail] = v;
+        indices[(size_t) tail] = index;
+        tail = (tail + 1) % cap;
+        while (indices[(size_t) head] <= index - length)
+            head = (head + 1) % cap;
+        ++index;
+        return values[(size_t) head];
+    }
+
+private:
+    int length = 1, head = 0, tail = 0;
+    juce::int64 index = 0;
+    std::vector<float> values;
+    std::vector<juce::int64> indices;
+};
+
+/** Simple integer delay line per channel. */
+class DelayLine
+{
+public:
+    void prepare (int maxChannels, int delaySamples)
+    {
+        length = juce::jmax (1, delaySamples);
+        buffers.assign ((size_t) maxChannels, std::vector<float> ((size_t) length, 0.0f));
+        pos = 0;
+    }
+    void reset() { for (auto& b : buffers) std::fill (b.begin(), b.end(), 0.0f); pos = 0; }
+    int getDelay() const noexcept { return length; }
+
+    /** Pushes one frame and returns the frame from `length` samples ago (in place). */
+    void process (float* frame, int numCh) noexcept
+    {
+        for (int c = 0; c < numCh; ++c)
+        {
+            auto& b = buffers[(size_t) c];
+            const float out = b[(size_t) pos];
+            b[(size_t) pos] = frame[c];
+            frame[c] = out;
+        }
+        if (++pos >= length) pos = 0;
+    }
+
+private:
+    std::vector<std::vector<float>> buffers;
+    int length = 1, pos = 0;
 };
 
 //==============================================================================
@@ -73,20 +197,31 @@ private:
 };
 
 //==============================================================================
-/** Stereo-linked look-ahead true-peak limiter.
-    Peaks are detected on a 4x windowed-sinc interpolation of the input, so
-    inter-sample peaks are caught too. A sliding minimum of the required gain
-    followed by a box filter of the same length guarantees that the delayed
-    signal never exceeds the ceiling. */
+/** Two-stage look-ahead true-peak limiter.
+
+    Detection: peaks are measured on a 4x windowed-sinc interpolation of the input, so
+    inter-sample peaks are caught. The required gain reduction (dB) goes through a sliding
+    maximum over the 5 ms look-ahead window, then two stages:
+      - fast stage: instant attack, release set by the user (catches transients),
+      - slow stage: follows the fast stage with a long attack/release and holds the average
+        reduction, so dense passages are levelled instead of pumped.
+    The larger of the two is converted to gain and smoothed by two cascaded moving averages
+    spanning the look-ahead window (an S-shaped, low-distortion attack). Because every gain
+    value inside the window is at or below the gain the delayed sample needs, the output can
+    never exceed the ceiling. */
 class LookaheadLimiter
 {
 public:
     void prepare (double sampleRate, int maxChannels)
     {
         sr = sampleRate;
-        length = juce::jmax (4, (int) std::round (0.0015 * sr));
-        required.assign ((size_t) length, 1.0f);
-        box.assign ((size_t) length, 1.0);
+        length = juce::jmax (8, (int) std::round (0.005 * sr));
+        box1Len = length / 2;
+        box2Len = length - box1Len;
+        box1.assign ((size_t) box1Len, 1.0);
+        box2.assign ((size_t) box2Len, 1.0);
+        dequeValue.assign ((size_t) length + 1, 0.0f);
+        dequeIndex.assign ((size_t) length + 1, 0);
         delay.assign ((size_t) maxChannels, std::vector<float> ((size_t) (length - 1 + detectDelay), 0.0f));
         history.assign ((size_t) maxChannels, {});
 
@@ -109,16 +244,16 @@ public:
 
     void reset()
     {
-        std::fill (required.begin(), required.end(), 1.0f);
-        std::fill (box.begin(), box.end(), 1.0);
-        for (auto& d : delay)
-            std::fill (d.begin(), d.end(), 0.0f);
-        for (auto& h : history)
-            h.fill (0.0f);
-        boxSum = (double) length;
-        pos = 0;
-        delayPos = 0;
-        env = 1.0f;
+        std::fill (box1.begin(), box1.end(), 1.0);
+        std::fill (box2.begin(), box2.end(), 1.0);
+        for (auto& d : delay) std::fill (d.begin(), d.end(), 0.0f);
+        for (auto& h : history) h.fill (0.0f);
+        box1Sum = (double) box1Len;
+        box2Sum = (double) box2Len;
+        b1Pos = b2Pos = delayPos = 0;
+        dqHead = dqTail = 0;
+        sampleIndex = 0;
+        fastDb = slowDb = 0.0f;
         minGain = 1.0f;
     }
 
@@ -127,11 +262,13 @@ public:
     void setParameters (float ceilingDb, float releaseMs, float driveDb = 0.0f)
     {
         ceiling = dbToGain (ceilingDb);
-        // Heavier limiting modulates the gain faster, which creates slightly larger inter-sample
-        // peaks than the detector predicts, so the safety margin grows with the drive.
-        const float margin = juce::jlimit (0.1f, 0.5f, 0.1f + 0.025f * driveDb);
-        detectCeiling = dbToGain (ceilingDb - margin);
-        releaseCoef = (float) std::exp (-1.0 / (juce::jmax (1.0, (double) releaseMs) * 0.001 * sr));
+        // the interpolator under-reads slightly under very heavy limiting; keep a small margin
+        const float margin = juce::jlimit (0.05f, 0.3f, 0.05f + 0.015f * driveDb);
+        detectCeilingDb = ceilingDb - margin;
+        auto coef = [this] (double ms) { return (float) std::exp (-1.0 / (ms * 0.001 * sr)); };
+        fastRelease = coef (juce::jmax (5.0f, releaseMs));
+        slowAttack  = coef (juce::jmax (80.0f, releaseMs * 2.0f));
+        slowRelease = coef (juce::jmax (500.0f, releaseMs * 6.0f));
     }
 
     void process (float* const* ch, int numCh, int n, bool enabled, float inputGain) noexcept
@@ -141,11 +278,11 @@ public:
 
         for (int i = 0; i < n; ++i)
         {
+            // --- true-peak detection on the incoming (not yet delayed) signal
             float peak = 0.0f;
             for (int c = 0; c < numCh; ++c)
             {
                 ch[c][i] *= drive;
-
                 auto& h = history[(size_t) c];
                 std::copy (h.begin() + 1, h.end(), h.begin());
                 h[(size_t) taps - 1] = ch[c][i];
@@ -160,39 +297,53 @@ public:
                 }
             }
 
-            const float req = (enabled && peak > detectCeiling) ? detectCeiling / peak : 1.0f;
-            required[(size_t) pos] = req;
+            const float reqDb = enabled ? juce::jmax (0.0f, gainToDb (peak) - detectCeilingDb) : 0.0f;
 
-            float gMin = 1.0f;
-            for (float r : required)
-                gMin = juce::jmin (gMin, r);
+            // --- sliding maximum over the look-ahead window (monotonic deque, O(1))
+            const int cap = length + 1;
+            while (dqHead != dqTail && dequeValue[(size_t) ((dqTail - 1 + cap) % cap)] <= reqDb)
+                dqTail = (dqTail - 1 + cap) % cap;
+            dequeValue[(size_t) dqTail] = reqDb;
+            dequeIndex[(size_t) dqTail] = sampleIndex;
+            dqTail = (dqTail + 1) % cap;
+            while (dequeIndex[(size_t) dqHead] <= sampleIndex - length)
+                dqHead = (dqHead + 1) % cap;
+            const float maxDb = dequeValue[(size_t) dqHead];
+            ++sampleIndex;
 
-            env = gMin < env ? gMin : env + (gMin - env) * (1.0f - releaseCoef);
+            // --- fast stage (peaks) and slow stage (levelling)
+            // The slow stage is the running average of the required reduction. The fast stage
+            // releases only down to that floor: on dense material the gain barely moves (no
+            // pumping), on sparse peaks the floor is near 0 dB and the limiter recovers fully.
+            const float sc = maxDb > slowDb ? slowAttack : slowRelease;
+            slowDb = sc * slowDb + (1.0f - sc) * maxDb;
+            const float floorDb = juce::jmax (maxDb, slowDb);
+            fastDb = maxDb >= fastDb ? maxDb : floorDb + (fastDb - floorDb) * fastRelease;
+            const double g = (double) dbToGain (-juce::jmax (fastDb, floorDb));
 
-            boxSum += (double) env - box[(size_t) pos];
-            box[(size_t) pos] = (double) env;
+            // --- two cascaded moving averages (S-shaped attack across the window)
+            box1Sum += g - box1[(size_t) b1Pos];
+            box1[(size_t) b1Pos] = g;
+            if (++b1Pos >= box1Len) { b1Pos = 0; box1Sum = 0.0; for (double v : box1) box1Sum += v; }
+            const double g1 = box1Sum / (double) box1Len;
 
-            if (++pos >= length)
-            {
-                pos = 0;
-                boxSum = 0.0;                       // re-sum once per cycle to stop drift
-                for (double b : box) boxSum += b;
-            }
+            box2Sum += g1 - box2[(size_t) b2Pos];
+            box2[(size_t) b2Pos] = g1;
+            if (++b2Pos >= box2Len) { b2Pos = 0; box2Sum = 0.0; for (double v : box2) box2Sum += v; }
+            const float gain = (float) (box2Sum / (double) box2Len);
+            minGain = juce::jmin (minGain, gain);
 
-            const float g = (float) (boxSum / (double) length);
-            minGain = juce::jmin (minGain, g);
-
+            // --- apply to the delayed signal
             for (int c = 0; c < numCh; ++c)
             {
                 auto& d = delay[(size_t) c];
                 const float delayed = d[(size_t) delayPos];
                 d[(size_t) delayPos] = ch[c][i];
-                float y = delayed * g;
+                float y = delayed * gain;
                 if (enabled)
                     y = juce::jlimit (-ceiling, ceiling, y);
                 ch[c][i] = y;
             }
-
             if (++delayPos >= delayLen)
                 delayPos = 0;
         }
@@ -209,11 +360,16 @@ private:
     static constexpr int taps = 24, detectDelay = taps / 2;
 
     double sr = 44100.0;
-    int length = 64, pos = 0, delayPos = 0;
-    float ceiling = 1.0f, detectCeiling = 1.0f, releaseCoef = 0.999f, env = 1.0f, minGain = 1.0f;
-    double boxSum = 64.0;
-    std::vector<float> required;
-    std::vector<double> box;
+    int length = 240, box1Len = 120, box2Len = 120, b1Pos = 0, b2Pos = 0, delayPos = 0;
+    int dqHead = 0, dqTail = 0;
+    juce::int64 sampleIndex = 0;
+    float ceiling = 1.0f, detectCeilingDb = 0.0f;
+    float fastRelease = 0.999f, slowAttack = 0.999f, slowRelease = 0.9999f;
+    float fastDb = 0.0f, slowDb = 0.0f, minGain = 1.0f;
+    double box1Sum = 0.0, box2Sum = 0.0;
+    std::vector<double> box1, box2;
+    std::vector<float> dequeValue;
+    std::vector<juce::int64> dequeIndex;
     std::vector<std::vector<float>> delay;
     std::vector<std::array<float, taps>> history;
     std::array<std::array<float, taps>, 3> interp {};
@@ -527,35 +683,66 @@ private:
 };
 
 //==============================================================================
-/** Transient shaper driven by the difference between a fast and a slow envelope. */
+/** Transient shaper with look-ahead (SPL-style differential envelopes).
+
+    A fast and a slow envelope follow the level; where the fast one rises above the slow one
+    there is a transient. The gain is applied to the signal delayed by 2 ms, so the boost
+    starts with the attack instead of after it, and it is smoothed so the sustain is not
+    modulated. Positive amounts emphasise attacks, negative amounts soften them. */
 class TransientShaper
 {
 public:
-    void prepare (double sr)
+    void prepare (double sr, int maxChannels)
     {
         auto coef = [sr] (double ms) { return (float) std::exp (-1.0 / (ms * 0.001 * sr)); };
-        fastAtt = coef (0.5);  fastRel = coef (30.0);
-        slowAtt = coef (25.0); slowRel = coef (150.0);
-        smooth = coef (1.0);
+        // Both followers share the release, so in a steady sustain they read the same level
+        // and the shaper does nothing; they only disagree while the level is rising.
+        fastAtt = coef (0.5);  slowAtt = coef (25.0);
+        release = coef (60.0);
+        gainAtt = coef (1.0);  gainRel = coef (45.0);
+        // 12 ms peak hold removes the waveform ripple down to ~40 Hz, so bass is not "detected" as attacks
+        hold.prepare ((int) std::round (0.012 * sr));
+        delay.prepare (maxChannels, (int) std::round (0.002 * sr));
         reset();
     }
 
-    void reset() { fast = slow = 0.0f; gainDb = 0.0f; }
+    void reset() { fast = slow = 0.0f; gainDb = 0.0f; delay.reset(); hold.reset(); }
+    int getLatency() const noexcept { return delay.getDelay(); }
 
-    /** amount: -1..1 */
-    float process (float level, float amount) noexcept
+    /** amount: -1..1. Always runs, so the latency stays constant. */
+    void process (float* const* ch, int numCh, int n, float amount) noexcept
     {
-        fast = level > fast ? fastAtt * fast + (1.0f - fastAtt) * level : fastRel * fast + (1.0f - fastRel) * level;
-        slow = level > slow ? slowAtt * slow + (1.0f - slowAtt) * level : slowRel * slow + (1.0f - slowRel) * level;
-        const float diff = juce::jmax (0.0f, gainToDb (fast + 1.0e-9f) - gainToDb (slow + 1.0e-9f));
-        const float target = juce::jlimit (-6.0f, 6.0f, amount * 0.8f * diff);
-        gainDb = smooth * gainDb + (1.0f - smooth) * target;
-        return dbToGain (gainDb);
+        float frame[2] {};
+        const bool active = std::abs (amount) > 1.0e-3f;
+        for (int i = 0; i < n; ++i)
+        {
+            float level = 0.0f;
+            for (int c = 0; c < numCh; ++c)
+                level = juce::jmax (level, std::abs (ch[c][i]));
+            level = hold.process (level);
+
+            fast = level > fast ? fastAtt * fast + (1.0f - fastAtt) * level : release * fast + (1.0f - release) * level;
+            slow = level > slow ? slowAtt * slow + (1.0f - slowAtt) * level : release * slow + (1.0f - release) * level;
+
+            const float diff = juce::jmax (0.0f, gainToDb (fast + 1.0e-6f) - gainToDb (slow + 1.0e-6f));
+            const float target = amount * 8.0f * std::tanh (diff / 10.0f); // up to about +/-7 dB on sharp attacks
+            const float gc = std::abs (target) > std::abs (gainDb) ? gainAtt : gainRel;
+            gainDb = gc * gainDb + (1.0f - gc) * target;
+            const float g = active ? dbToGain (gainDb) : 1.0f;
+
+            for (int c = 0; c < numCh; ++c)
+                frame[c] = ch[c][i];
+            delay.process (frame, numCh);
+            for (int c = 0; c < numCh; ++c)
+                ch[c][i] = frame[c] * g;
+        }
     }
 
 private:
-    float fastAtt = 0, fastRel = 0, slowAtt = 0, slowRel = 0, smooth = 0;
+    float fastAtt = 0, slowAtt = 0, release = 0, gainAtt = 0, gainRel = 0;
     float fast = 0, slow = 0, gainDb = 0;
+    SlidingMax hold;
+    DelayLine delay;
 };
 
 //==============================================================================

@@ -21,13 +21,13 @@ const char* moduleDescription (int m)
     static const char* text[] = {
         "Downward expander. Lowers noise and hiss between phrases without chopping tails.",
         "Low cut, low shelf, bell and high shelf. Drag the points in the analyser above.",
-        "Wideband glue compressor with a soft knee. Mastering rarely needs more than 1-2 dB of reduction.",
+        "RMS glue compressor with side-chain high-pass and auto (two-stage) release. Aim for 1-2 dB of reduction.",
         "Three-band compressor with phase-coherent Linkwitz-Riley crossovers. Controls boomy lows or harsh highs.",
-        "2x oversampled tape-style saturation. Warmth adds even harmonics, Mix blends it in parallel.",
+        "4x oversampled (linear-phase) tape-style saturation with high-frequency de-emphasis. Unity gain at low levels.",
         "Subtle mastering ambience: a dense FDN room with pre-delay and filtered return. Keep the mix low.",
         "Mid/side width with mono low end below the Bass Mono frequency.",
-        "2x oversampled soft clipper. Shaves transient peaks so the limiter works less.",
-        "1.5 ms look-ahead true-peak limiter. Gain sets the loudness, Ceiling the maximum true peak."
+        "4x oversampled (linear-phase) soft clipper. Shaves transient peaks so the limiter works less.",
+        "Two-stage 5 ms look-ahead true-peak limiter (fast peak stage + slow levelling stage). Gain sets the loudness."
     };
     return text[juce::jlimit (0, NumModules - 1, m)];
 }
@@ -44,7 +44,7 @@ std::vector<const char*> moduleParamIds (int m)
     {
         case ModGate:   return { "gtThresh", "gtRange", "gtRatio", "gtAttack", "gtHold", "gtRelease" };
         case ModEQ:     return { "eqLowCut", "eqLowFreq", "eqLowGain", "eqMidFreq", "eqMidGain", "eqMidQ", "eqHighFreq", "eqHighGain" };
-        case ModComp:   return { "compThresh", "compRatio", "compAttack", "compRelease", "compMakeup", "compMix" };
+        case ModComp:   return { "compThresh", "compRatio", "compAttack", "compRelease", "compScHpf", "compMakeup", "compMix" };
         case ModMulti:  return { "mbXLow", "mbXHigh", "mbThrLow", "mbThrMid", "mbThrHigh", "mbRatio", "mbAttack", "mbRelease" };
         case ModSat:    return { "satDrive", "satWarmth", "satMix" };
         case ModReverb: return { "rvMix", "rvSize", "rvDecay", "rvPreDelay", "rvLowCut", "rvHighCut", "rvWidth" };
@@ -75,8 +75,8 @@ const char* parameterHelp (const juce::String& id)
         { "outGain",     "Final trim after the limiter. Positive values are not needed: raise the limiter Gain instead." },
         { "lvlMatch",    "Plays the processed signal at the loudness of the input for fair A/B. Turn off before export." },
         { "tgtLufs",     "Integrated loudness that Learn aims for. -14 LUFS for most streaming, -16 for Apple Music." },
-        { "mTone",       "Tilts the whole spectrum: left is darker and warmer, right is brighter. About 2 dB at each end." },
-        { "mPunch",      "Transient shaper: right adds attack to drums, left softens it." },
+        { "mTone",       "Tilt EQ pivoting at 700 Hz (6 dB/oct shelves): left is darker and warmer, right is brighter, up to 3 dB at each end." },
+        { "mPunch",      "Look-ahead transient shaper: right adds attack to drums (up to about +6 dB), left softens it. Sustain is left alone." },
         { "mGlue",       "Pushes the compressor harder (lower threshold, slightly higher ratio)." },
         { "mWidth",      "Scales the stereo width of the Stereo module. The low end stays mono below Bass Mono." },
         { "gtThresh",    "Signals below this level are turned down. Set it just above the noise floor." },
@@ -97,6 +97,7 @@ const char* parameterHelp (const juce::String& id)
         { "compRatio",   "Mastering usually uses 1.2:1 to 2:1." },
         { "compAttack",  "Slower attack (20-50 ms) lets drum transients through for punch." },
         { "compRelease", "Set it to breathe with the groove. Too short pumps, too long flattens." },
+        { "compScHpf",   "Side-chain high-pass: the detector ignores lows below this, so the kick does not pump the mix (60-150 Hz)." },
         { "compMakeup",  "Gain after the compressor. Usually left at 0: the limiter sets the final loudness." },
         { "compMix",     "Parallel compression: blends the compressed and dry signal." },
         { "mbXLow",      "Crossover between the low and mid bands." },
@@ -108,7 +109,7 @@ const char* parameterHelp (const juce::String& id)
         { "mbAttack",    "Attack shared by all three bands." },
         { "mbRelease",   "Release shared by all three bands." },
         { "satDrive",    "Amount of drive into the saturator." },
-        { "satWarmth",   "Asymmetry: adds even harmonics for a warmer, tape-like tone." },
+        { "satWarmth",   "Asymmetry: adds even harmonics for a warmer, tape-like tone. Highs are de-emphasised before saturating, so it stays clean." },
         { "satMix",      "Blend of saturated and clean signal." },
         { "rvMix",       "Amount of reverb added. 3-8% is plenty in mastering." },
         { "rvSize",      "Room size." },
@@ -123,7 +124,7 @@ const char* parameterHelp (const juce::String& id)
         { "clipCeiling", "Output ceiling of the clipper." },
         { "limGain",     "Drive into the limiter. This sets the loudness of the master; Learn adjusts it for you." },
         { "limCeiling",  "Maximum true peak. -1 dBTP for streaming, -2 dBTP for loud masters (Spotify), -3 for vinyl." },
-        { "limRelease",  "Recovery time. Short is louder but can distort bass; 50-200 ms is typical." },
+        { "limRelease",  "Release of the fast stage. A slow levelling stage follows automatically, so dense parts are not pumped. 50-200 ms is typical." },
     };
 
     for (const auto& [key, text] : help)
@@ -221,6 +222,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     addF ("compRatio",   "Ratio",     skewed (1.0f, 10.0f, 2.5f),        2.0f, ":1", 2);
     addF ("compAttack",  "Attack",    skewed (0.1f, 100.0f, 15.0f),     30.0f, "ms", 1);
     addF ("compRelease", "Release",   skewed (10.0f, 1000.0f, 200.0f), 200.0f, "ms", 0);
+    addF ("compScHpf",   "SC HPF",    skewed (20.0f, 300.0f, 90.0f),   100.0f, "Hz", 0);
     addF ("compMakeup",  "Makeup",    linear (0.0f, 18.0f),              0.0f, "dB", 1);
     addF ("compMix",     "Mix",       linear (0.0f, 100.0f),           100.0f, "%",  0);
 
