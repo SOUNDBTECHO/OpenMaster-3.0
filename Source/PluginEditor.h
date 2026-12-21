@@ -6,23 +6,29 @@
 
 namespace omui
 {
-    const juce::Colour background { 0xff0c0e11 };
-    const juce::Colour bar        { 0xff13161b };
-    const juce::Colour panel      { 0xff171a20 };
-    const juce::Colour panelHi    { 0xff1f232a };
-    const juce::Colour well       { 0xff0f1115 };
-    const juce::Colour line       { 0xff2a2f38 };
-    const juce::Colour text       { 0xffe9ecf1 };
-    const juce::Colour dim        { 0xff8a929e };
-    const juce::Colour faint      { 0xff4a515c };
-    const juce::Colour accent     { 0xff36c9f6 };
-    const juce::Colour accentDeep { 0xff1b7fb0 };
-    const juce::Colour orange     { 0xffff8f3f };
-    const juce::Colour good       { 0xff4fd68f };
-    const juce::Colour warn       { 0xffffbe4d };
-    const juce::Colour bad        { 0xffff5c5c };
+    // palette from the OPENMASTER 3D design spec
+    const juce::Colour background { 0xff06090b };
+    const juce::Colour graphite   { 0xff252a2e };
+    const juce::Colour text       { 0xfff4f6f8 };
+    const juce::Colour secondary  { 0xffbdc6ca };
+    const juce::Colour cyan       { 0xff00e7fa };
+    const juce::Colour amber      { 0xffff9f34 };
+    const juce::Colour good       { 0xff35e48c };
+    const juce::Colour warn       { 0xffffc04d };
+    const juce::Colour bad        { 0xffff6967 };
+    const juce::Colour bar        { 0xff101417 };
+    const juce::Colour panel      { 0xff16191c };
+    const juce::Colour panelHi    { 0xff22272b };
+    const juce::Colour well       { 0xff080e10 };
+    const juce::Colour line       { 0xff2a3237 };
+    const juce::Colour dim        { 0xff8e989d };
+    const juce::Colour faint      { 0xff4f585d };
+    const juce::Colour accent     = cyan;
+    const juce::Colour accentDeep { 0xff009eb9 };
+    const juce::Colour orange     = amber;
 
     enum class Weight { regular, semibold, bold };
+    struct TypefaceCache;
     juce::Font font (float height, Weight weight = Weight::regular);
     void drawCaps (juce::Graphics&, const juce::String&, juce::Rectangle<int>, juce::Justification, float height = 11.0f,
                    juce::Colour colour = dim, Weight weight = Weight::semibold);
@@ -43,11 +49,16 @@ public:
     void drawButtonText (juce::Graphics&, juce::TextButton&, bool highlighted, bool down) override;
     void drawComboBox (juce::Graphics&, int width, int height, bool isButtonDown, int buttonX, int buttonY,
                        int buttonW, int buttonH, juce::ComboBox&) override;
+    void positionComboBoxText (juce::ComboBox&, juce::Label&) override;
     juce::Font getComboBoxFont (juce::ComboBox&) override;
     juce::Font getPopupMenuFont() override;
     juce::Font getTextButtonFont (juce::TextButton&, int) override;
     juce::Label* createSliderTextBox (juce::Slider&) override;
     void drawPopupMenuBackground (juce::Graphics&, int width, int height) override;
+
+private:
+    // Keeps the embedded typefaces and the font cache alive for as long as the editor exists.
+    juce::SharedResourcePointer<omui::TypefaceCache> typefaces;
 };
 
 //==============================================================================
@@ -151,6 +162,7 @@ public:
     explicit ModulePanel (OpenMasterProcessor&);
 
     void showModule (int module);
+    void repaintMeters();
     int getModule() const noexcept { return module; }
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -173,6 +185,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void refresh();
+    void mouseDown (const juce::MouseEvent&) override;
     void parentHierarchyChanged() override { targetSlider.sendLookAndFeelChange(); }
 
 private:
@@ -181,6 +194,7 @@ private:
     juce::Slider targetSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> targetAttachment;
     juce::TextButton learnButton { "LEARN" };
+    juce::Rectangle<int> versionCell (int index) const;
     juce::Rectangle<int> headArea, barArea, statArea, deliveryArea, learnInfoArea, platformArea, checkArea, versionArea;
     float grDisplay = 0.0f;
 };
@@ -201,7 +215,7 @@ public:
     /** Pulls fresh values from the processor (also called by the timer). */
     void refresh();
 
-    static constexpr int baseWidth = 1280, baseHeight = 800;
+    static constexpr int baseWidth = 1586, baseHeight = 992;
 
 private:
     class Content : public juce::Component
@@ -210,7 +224,10 @@ private:
         explicit Content (OpenMasterEditor& e) : owner (e) {}
         void paint (juce::Graphics&) override;
         void resized() override;
+        void renderBackground (float scale);
         OpenMasterEditor& owner;
+        juce::Image background;
+        float backgroundScale = 0.0f;
     };
 
     void timerCallback() override { refresh(); }
@@ -241,8 +258,9 @@ private:
     LoudnessPanel loudness;
     std::vector<std::unique_ptr<Knob>> macroKnobs;
 
-    juce::Rectangle<int> topBar, analyserArea, chainArea, moduleArea, macroArea, rightArea, statusArea;
+    juce::Rectangle<int> topBar, analyserArea, chainSection, chainArea, moduleArea, macroArea, gainArea, rightArea, statusArea;
     juce::String statusText;
+    unsigned int refreshCounter = 0;
     juce::Component::SafePointer<juce::Component> hoveredComponent;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::ComponentBoundsConstrainer constrainer;
