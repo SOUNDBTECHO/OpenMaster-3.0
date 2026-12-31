@@ -1272,7 +1272,7 @@ public:
         window.multiplyWithWindowingTable (data.data(), (size_t) fftSize);
         fft.performFrequencyOnlyForwardTransform (data.data());
 
-        constexpr int bins = fftSize / 2;
+        static constexpr int bins = fftSize / 2; // static: MSVC wants a capture for a plain local constant used in the lambda below
         const double norm = 4.0 / (double) fftSize;
         // cumulative power, so any fractional-octave band can be averaged in O(1)
         prefix[0] = 0.0;
