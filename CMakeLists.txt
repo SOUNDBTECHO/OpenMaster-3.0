@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(OpenMaster VERSION 0.6.0 LANGUAGES C CXX)
+project(OpenMaster VERSION 0.6.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,10 +27,23 @@ juce_add_binary_data(OpenMasterFonts
         Resources/Fonts/Inter-SemiBold.otf
         Resources/Fonts/Inter-Bold.otf)
 
+# The code normally lives in Source/. If newer files were uploaded to the top folder instead
+# (easy to do with GitHub's web upload), use those. Reference.h exists only since 0.6.
+set(OM_CODE_DIR Source)
+set(OM_TESTS_FILE Tests/Tests.cpp)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Reference.h" AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Source/Reference.h")
+    set(OM_CODE_DIR .)
+    set(OM_TESTS_FILE Tests.cpp)
+endif()
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${OM_CODE_DIR}/Reference.h")
+    message(FATAL_ERROR "Source/Reference.h is missing: the code in this repository is older than its version number.")
+endif()
+message(STATUS "OpenMaster ${PROJECT_VERSION}: building the code in '${OM_CODE_DIR}'")
+
 set(OM_SOURCES
-    Source/Params.cpp
-    Source/PluginProcessor.cpp
-    Source/PluginEditor.cpp)
+    ${OM_CODE_DIR}/Params.cpp
+    ${OM_CODE_DIR}/PluginProcessor.cpp
+    ${OM_CODE_DIR}/PluginEditor.cpp)
 
 if(APPLE)
     set(OM_FORMATS AU VST3 Standalone)
@@ -80,8 +93,8 @@ endif()
 # Offline tests: run the processor on synthetic audio and check the results.
 if(OM_BUILD_TESTS)
     juce_add_console_app(OpenMasterTests PRODUCT_NAME "OpenMasterTests")
-    target_sources(OpenMasterTests PRIVATE Tests/Tests.cpp ${OM_SOURCES})
-    target_include_directories(OpenMasterTests PRIVATE Source)
+    target_sources(OpenMasterTests PRIVATE ${OM_TESTS_FILE} ${OM_SOURCES})
+    target_include_directories(OpenMasterTests PRIVATE ${OM_CODE_DIR})
     target_compile_definitions(OpenMasterTests PRIVATE
         OM_VERSION_STRING="${PROJECT_VERSION}"
         JUCE_WEB_BROWSER=0
